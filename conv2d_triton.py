@@ -33,8 +33,46 @@ def conv2d_kernel(
     H_out, W_out,
     BLOCK_SIZE: tl.constexpr,
 ):
-    # TODO: Your implementation here
-    pass
+    # 1. Derive oc and spatial offset from program id
+    pid = tl.program_id(axis=0)
+    num_spatial = H_out * W_out
+    num_spatial_blocks = tl.cdiv(num_spatial, BLOCK_SIZE)
+    oc = pid // num_spatial_blocks
+    spatial_block_id = pid % num_spatial_blocks
+
+    # 2. Flat spatial indices for this block
+    spatial_offsets = spatial_block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+
+    # 3. Convert flat indices to (oh, ow)
+    oh = spatial_offsets // W_out
+    ow = spatial_offsets % W_out
+
+    # 4. Mask for out-of-bounds positions
+    mask = spatial_offsets < num_spatial
+
+    # 5. Initialize accumulator with bias
+    acc = tl.load(bias_ptr + oc)  # scalar
+    acc = acc + tl.zeros([BLOCK_SIZE], dtype=tl.float32)  # broadcast to vector
+
+    # 6. Loop over input channels and kernel spatial dims
+    for ic in range(C_in):
+        for kh in range(K):
+            for kw in range(K):
+                # Input indices: ih = oh * stride + kh, iw = ow * stride + kw
+                ih = oh * stride + kh
+                iw = ow * stride + kw
+                # input_padded[ic, ih, iw]
+                input_idx = ic * H_padded * W_padded + ih * W_padded + iw
+                input_val = tl.load(input_padded_ptr + input_idx, mask=mask, other=0.0)
+                # filter[oc, ic, kh, kw]
+                filter_idx = oc * (C_in * K * K) + ic * (K * K) + kh * K + kw
+                filter_val = tl.load(filter_ptr + filter_idx)
+                # Accumulate
+                acc += input_val * filter_val
+
+    # 7. Store result to output[oc, oh, ow]
+    output_idx = oc * H_out * W_out + spatial_offsets
+    tl.store(output_ptr + output_idx, acc, mask=mask)
 
 
 def conv2d_triton(input: torch.Tensor, weight: torch.Tensor,
